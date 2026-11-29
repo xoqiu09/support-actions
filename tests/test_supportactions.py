@@ -89,12 +89,43 @@ class SupportActionsTests(unittest.TestCase):
 
     def test_lookup_accepts_complete_order_id(self):
         with self.runner() as runner:
-            for message in ("查订单 A-101", "查订单A-101？", "查订单A-101发货了吗？"):
+            for message in (
+                "查订单 A-101", "查订单A-101？", "查订单A-101发货了吗？",
+                "查订单 A-101，发货了吗？", "查订单 A-101, 发货了吗?", "A-101，发货了吗？",
+            ):
                 with self.subTest(message=message):
                     step = runner.submit("A", plan(message, "A"))["steps"][0]
                     self.assertEqual(step["status"], trace.SUCCESS)
                     self.assertEqual(step["result"]["order_id"], "A-101")
                     self.assertIs(step["result"]["shipped"], False)
+
+    def test_list_accepts_explicit_order_list_query(self):
+        with self.runner() as runner:
+            for message in ("我的订单", "查看我的订单"):
+                with self.subTest(message=message):
+                    step = runner.submit("A", plan(message, "A"))["steps"][0]
+                    self.assertEqual((step["tool"], step["status"]), ("list_orders", trace.SUCCESS))
+                    self.assertEqual(
+                        [order["order_id"] for order in step["result"]["orders"]],
+                        ["A-101", "A-102", "A-103"],
+                    )
+
+    def test_cancel_requests_are_not_treated_as_order_queries(self):
+        with self.runner() as runner:
+            for message in ("取消订单 A-101", "取消我的订单 A-101", "查订单 A-101，再取消", "查订单 A-101再取消"):
+                with self.subTest(message=message):
+                    run = runner.submit("A", plan(message, "A"))
+                    self.assertEqual(
+                        [(event["tool"], event["status"]) for event in run["events"]],
+                        [("无法识别", REJECTED)],
+                    )
+                    self.assertEqual(run["status"], REJECTED)
+
+            for message in ("查订单 A-101", "A-101"):
+                with self.subTest(message=message):
+                    run = runner.submit("A", plan(message, "A"))
+                    self.assertEqual(run["status"], trace.SUCCESS)
+                    self.assertEqual(run["steps"][0]["result"]["order_id"], "A-101")
 
     def test_invalid_arguments_block_only_that_step_and_its_dependents(self):
         calls = [
@@ -126,6 +157,28 @@ class SupportActionsTests(unittest.TestCase):
             self.assertEqual(runner.backend.refund_count("A-102"), 0)
             self.assertEqual(runner.backend.order("A-103")["address"], "青柚东路***")
 
+    def test_unknown_shipping_status_is_preserved_and_blocks_address_change(self):
+        with self.runner() as runner:
+            before = runner.backend.order("A-102")["address"]
+            for shipped in (None, ""):
+                with self.subTest(shipped=shipped):
+                    with runner.db:
+                        runner.db.execute("UPDATE orders SET shipped = ? WHERE order_id = 'A-102'", (shipped,))
+
+                    lookup = runner.submit("A", plan("查订单 A-102", "A"))["steps"][0]
+                    listing = runner.submit("A", plan("我的订单", "A"))["steps"][0]
+                    listed_order = next(order for order in listing["result"]["orders"] if order["order_id"] == "A-102")
+                    with self.subTest(operation="lookup_order"):
+                        self.assertIsNone(lookup["result"]["shipped"])
+                    with self.subTest(operation="list_orders"):
+                        self.assertIsNone(listed_order["shipped"])
+
+                    change = runner.submit("A", plan("A-102 改地址 海棠路26号", "A"))["steps"][0]
+                    with self.subTest(operation="change_address"):
+                        self.assertEqual((change["status"], change["error"]), (REJECTED, "订单发货状态未知"))
+                    with self.subTest(operation="stored_address"):
+                        self.assertEqual(runner.backend.order("A-102")["address"], before)
+
     def test_address_questions_do_not_change_the_order(self):
         with self.runner() as runner:
             before = runner.backend.order("A-101")["address"]
@@ -138,6 +191,20 @@ class SupportActionsTests(unittest.TestCase):
                         event["tool"] == "change_address" and event["status"] == trace.SUCCESS
                         for event in events
                     ))
+
+    def test_multiple_address_changes_in_one_message_are_rejected(self):
+        run_id = "multiple-address-changes"
+        with self.runner() as runner:
+            orders = ("A-101", "A-102")
+            before = [runner.backend.order(order_id)["address"] for order_id in orders]
+            for separator in ("；", "\n"):
+                with self.subTest(separator=separator):
+                    message = f"A-101 改地址 青禾路18号{separator}A-102 改地址 松果路9号"
+                    with self.assertRaisesRegex(ValueError, "请分开提交"):
+                        runner.submit("A", plan(message, "A"), run_id=run_id)
+                    self.assertEqual([runner.backend.order(order_id)["address"] for order_id in orders], before)
+                    with self.assertRaisesRegex(ValueError, "运行号不存在"):
+                        trace.replay(self.directory, run_id)
 
     def test_address_change_without_new_address_keeps_independent_lookup(self):
         with self.runner() as runner:

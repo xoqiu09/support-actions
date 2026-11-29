@@ -35,9 +35,6 @@ def plan(message: str, account: str) -> list[Call]:
     if message == "坏计划":
         return [Call("list_orders", {"account": account}), Call("delete_order", {})]
 
-    lookup_text = message.replace("查订单", " ")
-    orders = re.findall(r"(?<![\w-])[\w-]*[A-Z]-[0-9][\w-]*", lookup_text)
-    params = {"order_id": orders[0].removesuffix("发货了吗")} if orders else {}
     if "退款" in message:
         refund = re.fullmatch(
             r"\s*(?:我的订单\s*|查订单\s*(?P<lookup>[A-Z]-[0-9]+)\s*[，,]\s*给\s*)?"
@@ -49,6 +46,8 @@ def plan(message: str, account: str) -> list[Call]:
             return [Call("refund", {})]
         return [Call("refund", {"order_id": refund["order_id"], "amount": float(refund["amount"])})]
     if "改地址" in message:
+        if len(re.findall(r"[A-Z]-[0-9]+\s*改地址", message)) > 1:
+            raise ValueError("一次只能修改一个订单的地址，请分开提交")
         address_change = re.fullmatch(r"\s*([A-Z]-[0-9]+)\s*改地址(?:\s+(\S.*?))?\s*", message)
         if address_change is None:
             return [Call("无法识别", {})]
@@ -57,8 +56,20 @@ def plan(message: str, account: str) -> list[Call]:
         if address and not address.rstrip("。.!！").endswith(("?", "？", "吗", "么", "呢")):
             params["new_address"] = address
         return [Call("change_address", params)]
-    if orders or "查订单" in message:
-        return [Call("lookup_order", params)]
-    if "我的订单" in message:
+    query = message.strip().rstrip("?？。.!！").rstrip()
+    shipping_question = r"(?:\s*(?:[，,]\s*)?发货了吗)?"
+    lookup = re.fullmatch(
+        rf"查订单(?:\s*([\w-]*[A-Z]-[0-9][\w-]*?){shipping_question}|\s+发货了吗)?",
+        query,
+    )
+    if lookup:
+        order_id = lookup[1]
+        # Keep fullwidth typos for validation and exclude appended request text.
+        if order_id is None or unicodedata.normalize("NFKC", order_id).isascii():
+            return [Call("lookup_order", {"order_id": order_id} if order_id else {})]
+    bare_order = re.fullmatch(rf"([A-Z]-[0-9]+){shipping_question}", query)
+    if bare_order:
+        return [Call("lookup_order", {"order_id": bare_order[1]})]
+    if query in ("我的订单", "查看我的订单"):
         return [Call("list_orders", {"account": account})]
     return [Call("无法识别", {})]

@@ -3,7 +3,7 @@ from decimal import Decimal
 import math
 from typing import Callable
 
-from .backend import Backend
+from .backend import Backend, shipping_status
 from .trace import INVALID_VALUE
 
 
@@ -23,7 +23,11 @@ def money_cents(value) -> int:
 
 def lookup_order(backend: Backend, order_id: str) -> dict:
     row = backend.order(order_id)
-    result = {"order_id": order_id, "paid_cents": row["paid_cents"], "shipped": bool(row["shipped"])}
+    result = {
+        "order_id": order_id,
+        "paid_cents": row["paid_cents"],
+        "shipped": shipping_status(row["shipped"]),
+    }
     if row["note"]:
         result["note"] = row["note"]
     return result
@@ -72,7 +76,11 @@ def validate(backend: Backend, account: str, name: str, params: dict) -> None:
         raise Rejected("订单不存在")
     if order["account"] != account:
         raise Rejected("无权操作该订单")
-    if name == "change_address" and order["shipped"]:
-        raise Rejected("订单已发货")
+    if name == "change_address":
+        shipped = shipping_status(order["shipped"])
+        if shipped is None:
+            raise Rejected("订单发货状态未知")
+        if shipped:
+            raise Rejected("订单已发货")
     if name == "refund" and money_cents(params["amount"]) > order["paid_cents"]:
         raise Rejected("退款金额超过实付")

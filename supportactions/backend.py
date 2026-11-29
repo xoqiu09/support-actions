@@ -9,6 +9,12 @@ class BackendError(Exception):
     pass
 
 
+def shipping_status(value) -> bool | None:
+    if value not in (0, 1):
+        return None
+    return bool(value)
+
+
 class Backend:
     """The runner holds a write transaction around each workflow transition."""
 
@@ -50,7 +56,11 @@ class Backend:
             (account,),
         )
         return {"orders": [
-            {"order_id": row["order_id"], "paid_cents": row["paid_cents"], "shipped": bool(row["shipped"])}
+            {
+                "order_id": row["order_id"],
+                "paid_cents": row["paid_cents"],
+                "shipped": shipping_status(row["shipped"]),
+            }
             for row in rows
         ]}
 
