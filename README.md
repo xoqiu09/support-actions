@@ -25,13 +25,15 @@ python3 -m supportactions ask --account A "A-102 退款 39 元"
 
 演示数据均为虚构，无真实模型或用户。Owner 定需求和验收标准，指导 AI 编程工具实现。
 
-## English summary
+## English overview
 
-- A support team needs to handle order requests without exposing another customer’s orders or issuing duplicate refunds.
-- The demo looks up orders, updates shipping addresses before dispatch, and puts refunds in an approval queue.
-- Large refunds require approval under two distinct approver IDs. The audit trail can be replayed without calling the simulated backend.
-- All 84 tests passed for this version. Deliberately breaking key rules made the corresponding tests fail.
-- The demo uses fictional data, has no live model or users, and was built with AI coding tools under the owner’s requirements and acceptance criteria.
+This demo shows how a customer support team at a fictional appliance retailer can handle order requests. The assistant can look up orders for the current account only, change a delivery address before dispatch, and submit a refund for approval.
+
+Every refund needs human approval. By default, refunds over 500 yuan need two different approver IDs. The demo counts the IDs without checking who entered them. Staff can review each recorded step without repeating the action.
+
+All 84 automated tests passed. Retrying the same refund step in the same run after a timeout or restart did not issue a second refund. When the order access rule was deliberately broken in a test copy, the test for access to another customer’s order failed.
+
+I set the requirements and acceptance criteria and guided the AI coding tools that wrote the code. The demo uses fictional data and fixed rules to choose actions. It makes no calls to an AI model and has no real users.
 
 ## 运行
 
