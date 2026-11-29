@@ -35,7 +35,9 @@ python3 -m supportactions ask --account A "A-102 退款 39 元"
 
 ## 运行
 
-需要 Python 3.10 或更新版本，只用标准库。下面的示例从空的本地状态开始，在仓库根目录执行。若 Python 装在别处，把 `/opt/homebrew/bin/python3` 换成你的解释器路径。
+需要 Python 3.10 或更新版本，只用标准库。在仓库根目录执行。若 Python 装在别处，把 `/opt/homebrew/bin/python3` 换成你的解释器路径。
+
+快速入门和下面的示例共用本地记录。若上面的 39 元退款仍待审，`approvals` 会显示两笔待审记录，用运行号区分。下面首次回放和批准使用刚提取的 `run_id`，对应 199 元的退款。
 
 ```sh
 /opt/homebrew/bin/python3 -m unittest -v
@@ -47,7 +49,15 @@ printf '%s\n' "$pending"
 run_id=$(printf '%s\n' "$pending" | awk 'NR == 1 {print $2}')
 /opt/homebrew/bin/python3 -m supportactions approvals
 /opt/homebrew/bin/python3 -m supportactions replay "$run_id"
-# 先核对第 1 步是订单 A-102 退款 199 元，再批准。
+```
+
+先在回放中核对第 1 步是订单 A-102 退款 199 元，状态为“待审”。审批自入队起有效五分钟。核对后再运行下一块。
+
+在同一个终端继续。若换了终端，先进入同一个仓库根目录，再执行 `run_id=完整运行号`，把等号右边换成刚才打印的号码。
+
+再次批准应返回与首次相同的金额，`refunded_cents` 为 19900（199 元）。回放中应只有一条 `step` 为 1、`tool` 为 `refund`、`status` 为“成功”的事件。
+
+```sh
 /opt/homebrew/bin/python3 -m supportactions approve "$run_id" 1
 /opt/homebrew/bin/python3 -m supportactions approve "$run_id" 1
 /opt/homebrew/bin/python3 -m supportactions replay "$run_id"
@@ -69,7 +79,7 @@ run_id=$(printf '%s\n' "$pending" | awk 'NR == 1 {print $2}')
 ```
 
 - `ask` 按固定规则生成计划，打印运行号和各步状态。退款提交后停在“待审”。查 B-202 会显示“可疑指令”。
-- `approvals` 显示审批状态和截止时间。审批自入队起有效五分钟。`approve` 后面填运行号和步骤号，重复批准会返回已有结果。`--approver` 填演示审批人标识，省略时使用默认审批人。系统去掉首尾空格并忽略大小写，只保存用于去重的标识摘要。`reject` 会结束本次运行，余下步骤记为“未执行”。
+- `approvals` 显示审批状态和截止时间。`approve` 后面填运行号和步骤号，重复批准会返回已有结果。`--approver` 填演示审批人标识，省略时使用默认审批人。系统去掉首尾空格并忽略大小写，只保存用于去重的标识摘要。`reject` 会结束本次运行，余下步骤记为“未执行”。
 - `replay` 按原顺序打印每条审计事件和最终状态，业务系统调用次数为零。记录保留可疑标记和大额审批计数。地址记录像 `青柚路***`，金额结果以分为单位。
 - `demo` 使用独立的虚构数据和固定时钟。导出 JSON 的 `scenarios` 有七个 M1 场景，`m2_scenarios` 有六个 M2 场景，展示可疑备注、超限拒绝、边界重置和双人审批。重复生成的文件逐字节一致。
 
