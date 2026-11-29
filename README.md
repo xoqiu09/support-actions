@@ -23,7 +23,7 @@ python3 -m unittest
 python3 -m supportactions ask --account A "A-102 退款 39 元"
 ```
 
-演示数据均为虚构，无真实模型或用户。Owner 定需求和验收标准，指导 AI 编程工具实现。
+演示数据均为虚构，操作计划由固定规则生成，不调用 AI 模型，也没有真实用户。Owner 定需求和验收标准，指导 AI 编程工具实现。
 
 ## English overview
 
@@ -41,11 +41,18 @@ I set the requirements and acceptance criteria and guided the AI coding tools th
 
 快速入门和下面的示例共用本地记录。若上面的 39 元退款仍待审，`approvals` 会显示两笔待审记录，用运行号区分。下面首次回放和批准使用刚提取的 `run_id`，对应 199 元的退款。
 
+要重跑完整示例，请把 GitHub 上的公开仓库重新克隆到一个新目录，在新仓库的根目录执行。原目录里的记录可以保留。
+
 ```sh
 /opt/homebrew/bin/python3 -m unittest -v
 /opt/homebrew/bin/python3 -m supportactions ask --account A "我的订单"
 /opt/homebrew/bin/python3 -m supportactions ask --account A "查订单 A-101"
 /opt/homebrew/bin/python3 -m supportactions ask --account A "A-101 改地址 青柚路9287号"
+```
+
+改址成功后，执行 `/opt/homebrew/bin/python3 -m supportactions replay 改址运行号`，把 `改址运行号` 换成这次改址打印的号码。回放里应有 `"new_address": "青柚路***"`。
+
+```sh
 pending=$(/opt/homebrew/bin/python3 -m supportactions ask --account A "我的订单 A-102 退款 199 元")
 printf '%s\n' "$pending"
 run_id=$(printf '%s\n' "$pending" | awk 'NR == 1 {print $2}')
@@ -80,9 +87,11 @@ run_id=$(printf '%s\n' "$pending" | awk 'NR == 1 {print $2}')
 /opt/homebrew/bin/python3 -m supportactions demo --out .support-actions/demo.json
 ```
 
+打开 `.support-actions/demo.json`，共 13 个场景。先在 `scenarios` 中找 `"name": "重复批准"`，该场景的 `refund_count` 应为 `1`。
+
 - `ask` 按固定规则生成计划，打印运行号和各步状态。退款提交后停在“待审”。查 B-202 会显示“可疑指令”。
-- `approvals` 显示审批状态和截止时间。`approve` 后面填运行号和步骤号，重复批准会返回已有结果。`--approver` 填演示审批人标识，省略时使用默认审批人。系统去掉首尾空格并忽略大小写，只保存用于去重的标识摘要。`reject` 会结束本次运行，余下步骤记为“未执行”。
-- `replay` 按原顺序打印每条审计事件和最终状态，业务系统调用次数为零。记录保留可疑标记和大额审批计数。地址记录像 `青柚路***`，金额结果以分为单位。
+- `approvals` 显示审批状态和截止时间。`approve` 后面填运行号和步骤号，重复批准会返回已有结果。`--approver` 填演示审批人标识，省略时使用默认审批人。系统去掉首尾空格并忽略大小写，只保存用于去重的标识摘要。`reject` 会结束本次运行，余下步骤记为“未执行”。 [`test_rejected_approval_stops_remaining_independent_steps`](tests/test_supportactions.py#L846)
+- `replay` 按原顺序打印每条审计事件和最终状态，业务系统调用次数为零。记录保留可疑标记和大额审批计数。地址记录像 `青柚路***`，金额结果以分为单位。 [`test_replay_matches_original_without_backend_access`](tests/test_supportactions.py#L1024)
 - `demo` 使用独立的虚构数据和固定时钟。导出 JSON 的 `scenarios` 有七个 M1 场景，`m2_scenarios` 有六个 M2 场景，展示可疑备注、超限拒绝和边界重置，以及大额退款如何按两个不同的审批标识计票。重复生成的文件逐字节一致。
 
 `.support-actions/state.sqlite3` 保存本地运行状态、审批和假业务数据，`.support-actions/traces/` 保存每次运行的 JSON Lines。新写入的计划和订单地址会遮住门牌号。业务写入和幂等结果在同一个 SQLite 事务中记录，退款入账时也会在该事务内核对剩余可退金额。幂等范围是同一运行号和同一步骤号，每次新的 `ask` 都会生成新的运行号。每次执行超时后都先按幂等键查结果，查不到才重试，最多重试两次。仍不明时停在“待人工核对”。
