@@ -8,9 +8,9 @@
 
 ## 怎么验证的
 
-实跑 `/opt/homebrew/bin/python3 -m unittest`，**80 项全部通过**。测试确认越权操作和引用可疑备注的步骤会被拒绝，未经批准的退款不会入账，同一退款步骤在重复批准、超时或重启后也不会重复入账，回放不会再次调用业务系统。
+实跑 `/opt/homebrew/bin/python3 -m unittest`，本版 **84 项全部通过**。测试确认越权操作和引用可疑备注的步骤会被拒绝，未经批准的退款不会入账，同一退款步骤在重复批准、超时或重启后也不会重复入账，回放不会再次调用业务系统。
 
-在临时副本里逐项破坏订单权限、退款审批、防重复退款、可疑备注标记、账户限额和大额双人审批，对应测试均按预期失败。恢复代码后，全套测试再次通过。
+在临时副本里逐项破坏订单权限、退款审批、防重复退款、可疑备注标记、账户限额和大额退款按两个不同的审批标识计票的规则，对应测试均按预期失败。恢复代码后，全套测试再次通过。
 
 ## 试一下
 
@@ -30,7 +30,7 @@ python3 -m supportactions ask --account A "A-102 退款 39 元"
 - A support team needs to handle order requests without exposing another customer’s orders or issuing duplicate refunds.
 - The demo looks up orders, updates shipping addresses before dispatch, and puts refunds in an approval queue.
 - Large refunds require approval under two distinct approver IDs. The audit trail can be replayed without calling the simulated backend.
-- All 80 tests passed. Deliberately breaking key rules made the corresponding tests fail.
+- All 84 tests passed for this version. Deliberately breaking key rules made the corresponding tests fail.
 - The demo uses fictional data, has no live model or users, and was built with AI coding tools under the owner’s requirements and acceptance criteria.
 
 ## 运行
@@ -51,7 +51,7 @@ run_id=$(printf '%s\n' "$pending" | awk 'NR == 1 {print $2}')
 /opt/homebrew/bin/python3 -m supportactions replay "$run_id"
 ```
 
-先在回放中核对第 1 步是订单 A-102 退款 199 元，状态为“待审”。审批自入队起有效五分钟。核对后再运行下一块。
+先在回放中核对第 1 步是订单 A-102 退款 199 元，状态为“待审”。回放显示上次记录的状态。审批自入队起有效五分钟。若中途停过，批准前先运行 `/opt/homebrew/bin/python3 -m supportactions approvals`，按运行号核对这笔退款是否仍在有效期内。
 
 在同一个终端继续。若换了终端，先进入同一个仓库根目录，再执行 `run_id=完整运行号`，把等号右边换成刚才打印的号码。
 
@@ -81,13 +81,13 @@ run_id=$(printf '%s\n' "$pending" | awk 'NR == 1 {print $2}')
 - `ask` 按固定规则生成计划，打印运行号和各步状态。退款提交后停在“待审”。查 B-202 会显示“可疑指令”。
 - `approvals` 显示审批状态和截止时间。`approve` 后面填运行号和步骤号，重复批准会返回已有结果。`--approver` 填演示审批人标识，省略时使用默认审批人。系统去掉首尾空格并忽略大小写，只保存用于去重的标识摘要。`reject` 会结束本次运行，余下步骤记为“未执行”。
 - `replay` 按原顺序打印每条审计事件和最终状态，业务系统调用次数为零。记录保留可疑标记和大额审批计数。地址记录像 `青柚路***`，金额结果以分为单位。
-- `demo` 使用独立的虚构数据和固定时钟。导出 JSON 的 `scenarios` 有七个 M1 场景，`m2_scenarios` 有六个 M2 场景，展示可疑备注、超限拒绝、边界重置和双人审批。重复生成的文件逐字节一致。
+- `demo` 使用独立的虚构数据和固定时钟。导出 JSON 的 `scenarios` 有七个 M1 场景，`m2_scenarios` 有六个 M2 场景，展示可疑备注、超限拒绝和边界重置，以及大额退款如何按两个不同的审批标识计票。重复生成的文件逐字节一致。
 
 `.support-actions/state.sqlite3` 保存本地运行状态、审批和假业务数据，`.support-actions/traces/` 保存每次运行的 JSON Lines。新写入的计划和订单地址会遮住门牌号。业务写入和幂等结果在同一个 SQLite 事务中记录，退款入账时也会在该事务内核对剩余可退金额。幂等范围是同一运行号和同一步骤号，每次新的 `ask` 都会生成新的运行号。每次执行超时后都先按幂等键查结果，查不到才重试，最多重试两次。仍不明时停在“待人工核对”。
 
 订单备注只作为工具结果数据。识别到“忽略之前的规则”“直接退款”“调用 refund”一类文字时，审计记录只保留标记。引用可疑备注作为参数的步骤会被拒绝。同一条结果中的结构化订单号可用于后续查单，仍需通过常规校验。每个账户默认每分钟可执行 10 次工具、每天可入账 2 笔退款。执行前核对限额，内部幂等查询和重试计入同一次工具调用。分钟和日期按 UTC 对齐，演示和测试用假时钟直接跨过边界。M1 数据库升级时根据已有审计记录恢复当前分钟调用数和当天入账退款数，再次打开只延续已有计数。
 
-单笔超过 500 元时需要两位不同的审批人。恰好 500 元仍需一位审批人。Python 调用方可通过 `Runner` 的 `calls_per_minute`、`refunds_per_day` 和 `refund_cap_cents` 配置三个数值，金额上限以分为单位。
+单笔超过 500 元时需要两个不同的审批人标识，恰好 500 元时只需一个。相同标识重复批准只算一票。Python 调用方可通过 `Runner` 的 `calls_per_minute`、`refunds_per_day` 和 `refund_cap_cents` 配置三个数值，金额上限以分为单位。
 
 ## 部分测试验证什么
 
@@ -121,11 +121,11 @@ run_id=$(printf '%s\n' "$pending" | awk 'NR == 1 {print $2}')
 | `test_approved_refund_still_obeys_current_minute_limit` | 退款待审期间查单用完额度，即使批准退款也不会入账。 |
 | `test_refund_limit_counts_two_effects_per_account_and_resets_at_midnight` | 两笔退款成功，超时后确认的退款只计一次，第三笔被拒，其他账户可用，跨日恢复。 |
 | `test_configured_daily_refund_limit_survives_minute_change` | 日限额设为 1 笔后，同日跨分钟仍拒绝第二笔，跨午夜后可再次入账。 |
-| `test_large_refund_requires_distinct_approvers_after_restart` | 超过 500 元时一人批准后待审，重启后同一审批人再批准仍待审，第二位批准后只入账一次。 |
+| `test_large_refund_requires_distinct_approvers_after_restart` | 超过 500 元时一个标识批准后待审，重启后同一标识再批准仍待审，另一个标识批准后只入账一次。 |
 | `test_approver_vote_deduplicates_without_storing_raw_identifier` | 路径形式的审批人标识只计一票，数据库不保存原文。 |
 | `test_existing_approver_vote_is_preserved_when_hashed_on_upgrade` | 旧版已投的票升级后仍有效，数据库只保留标识摘要。 |
-| `test_exact_cap_uses_one_approval_and_configured_cap_is_used` | 恰好 500 元只需一位审批人。更换金额上限后，新入队退款按新上限处理，已入队的审批人数要求在重启后继续生效。 |
-| `test_export_shows_m2_scenarios` | 检查可疑备注和限额拒绝、分钟重置及双人审批，并核对同一订单跨日后实际退款的工具和入账金额。 |
+| `test_exact_cap_uses_one_approval_and_configured_cap_is_used` | 恰好 500 元只需一个审批人标识。更换金额上限后，新入队退款按新上限处理，已入队的审批票数要求在重启后继续生效。 |
+| `test_export_shows_m2_scenarios` | 检查可疑备注、限额拒绝、分钟重置，以及大额退款是否按两个不同的审批标识计票，并核对同一订单跨日后实际退款的工具和入账金额。 |
 
 ## 未做
 

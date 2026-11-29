@@ -51,6 +51,7 @@ class Runner:
             if version == 0:
                 self._restore_quota_usage()
                 self.approvals.upgrade_votes()
+                self._restore_legacy_vote_events()
             if version < 2:
                 self.approvals.upgrade_deadlines()
             if version < 3:
@@ -85,6 +86,19 @@ class Runner:
             amount = json.loads(row["plan"])[row["step"] - 1]["params"]["amount"]
             self.db.execute("UPDATE approvals SET required = ? WHERE run_id = ? AND step = ?",
                             (self._required_approvals(amount), row["run_id"], row["step"]))
+
+    def _restore_legacy_vote_events(self) -> None:
+        # An older database can have a saved vote that was never reflected in its audit trail.
+        for approval in self.approvals.all():
+            if approval["status"] != PENDING or approval["required"] != 2:
+                continue
+            run_id, step = approval["run_id"], approval["step"]
+            votes = self.approvals.count_votes(run_id, step)
+            if not votes:
+                continue
+            event = trace.latest(self.db, run_id).get(step)
+            if event and event["status"] == PENDING and event.get("approvals_received", 0) != votes:
+                trace.record(self.db, {**event, "time": self.clock().isoformat(), "approvals_received": votes})
 
     def _repair_rejected_refund_approvals(self) -> None:
         rows = self.db.execute("""
@@ -160,11 +174,19 @@ class Runner:
             raise ValueError("审批人不能为空")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            previous = self.approvals.get(run_id, step) if type(step) is int and step > 0 else None
+            was_pending = previous is not None and previous["status"] == PENDING
+            votes_before = None
+            if was_pending and previous["required"] == 2 and decision == APPROVED:
+                votes_before = self.approvals.count_votes(run_id, step)
             status = self.approvals.decide(run_id, step, self.clock(), decision, approver=approver)
             if fail_on_conflict and status in (APPROVED, REJECTED) and status != decision:
                 action = "批准" if decision == APPROVED else "拒绝"
                 raise ValueError(f"该退款{status}，本次{action}未生效")
-            self._advance(run_id)
+            if was_pending and (
+                status != PENDING or self.approvals.count_votes(run_id, step) != votes_before
+            ):
+                self._advance(run_id)
         return trace.replay(self.directory, run_id)
 
     def queue(self) -> list[dict]:
@@ -324,6 +346,14 @@ class Runner:
                 except TimeoutError:
                     return record(trace.REVIEW, error="查询执行结果超时", attempt=attempt, source="幂等查询")
                 if result is not None:
+                    if is_refund and (
+                        not isinstance(result, dict)
+                        or result.get("order_id") != call.params["order_id"]
+                        or type(result.get("refunded_cents")) is not int
+                        or result["refunded_cents"] != money_cents(call.params["amount"])
+                    ):
+                        return record(trace.REVIEW, error="退款回执无法确认订单号和金额",
+                                      attempt=attempt, source="幂等查询")
                     return record(trace.SUCCESS, result=result, attempt=attempt, source="幂等查询")
                 record("查询无记录", attempt=attempt, source="幂等查询")
             except BackendError as exc:

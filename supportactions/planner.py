@@ -52,6 +52,8 @@ def plan(message: str, account: str) -> list[Call]:
         if address_change is None:
             return [Call("无法识别", {})]
         address = address_change[2]
+        if address and re.match(r"(?:请\s*)?从\s*\S.*?改\s*到\s*\S", address):
+            raise ValueError("请只填写新地址")
         if address and re.search(
             r"(?:^|[，,；;。\s])\s*(?:请\s*)?(?:等(?:我)?确认(?:后)?|确认后)"
             r"\s*再\s*(?:修)?改(?:地址)?[。.!！]*$",
