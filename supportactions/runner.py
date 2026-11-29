@@ -11,7 +11,7 @@ from . import trace
 from .approvals import APPROVED, EXPIRED, PENDING, REJECTED, Approvals
 from .backend import Backend, BackendError
 from .planner import SUSPICIOUS_INSTRUCTION, Call, has_suspicious_instruction
-from .tools import TOOLS, Rejected, money_cents, validate
+from .tools import TOOLS, InvalidPaidAmount, Rejected, money_cents, validate
 
 
 def _quota_windows(now: datetime) -> tuple[str, str]:
@@ -193,7 +193,8 @@ class Runner:
             status = event["status"]
             if status in (PENDING, trace.REVIEW):
                 break
-            if status == REJECTED and TOOLS[call.tool].risk == "high":
+            if (status == REJECTED and TOOLS[call.tool].risk == "high"
+                    and event.get("error") != InvalidPaidAmount.reason):
                 approval = self.approvals.get(run_id, step)
                 if approval and approval["status"] == REJECTED:
                     for later_step, later_call in enumerate(calls[step:], step + 1):
@@ -219,10 +220,19 @@ class Runner:
             if field_sources and isinstance(call.params, dict):
                 resolved = {arg: self._result_argument(events[dep], field)
                             for arg, (dep, field) in field_sources.items()}
+                if "new_address" in resolved:
+                    resolved["new_address"] = trace.stored_address(resolved["new_address"])
                 call = replace(call, params={**call.params, **resolved})
                 record = partial(self._record, run_id, step, call)
             validate(self.backend, account, call.tool, call.params)
         except Rejected as exc:
+            if isinstance(exc, InvalidPaidAmount) and events.get(step, {}).get("status") == PENDING:
+                approval = self.approvals.get(run_id, step)
+                if approval["status"] in (REJECTED, EXPIRED):
+                    return record(approval["status"], error="审批未通过")
+                # The current vote may have completed approval before validation ran.
+                self.db.execute("UPDATE approvals SET status = ? WHERE run_id = ? AND step = ?",
+                                (REJECTED, run_id, step))
             return record(REJECTED, error=str(exc))
 
         tool = TOOLS[call.tool]
@@ -252,14 +262,15 @@ class Runner:
             return record(REJECTED, error=f"该账户每分钟最多调用 {self.calls_per_minute} 次工具")
         self._use_quota(account, minute)
 
-        handler = partial(tool.handler, self.backend)
         if tool.risk == "read":
-            return record(trace.SUCCESS, result=handler(**call.params))
+            return record(trace.SUCCESS, result=tool.handler(self.backend, **call.params))
 
-        def succeeded(result, **details):
+        def apply_effect(**params):
+            result = tool.handler(self.backend, **params)
+            # The backend only calls this handler for a new effect in this transaction.
             if is_refund:
                 self._use_quota(account, day)
-            return record(trace.SUCCESS, result=result, **details)
+            return result
 
         record("待执行")
         key = f"{run_id}:{step}"
@@ -267,17 +278,20 @@ class Runner:
             if attempt > 1:
                 record("重试中", attempt=attempt)
             try:
-                result = self.backend.execute(key, handler, **call.params)
+                result = self.backend.execute(key, apply_effect, **call.params)
             except TimeoutError:
                 record("结果不明", error="业务系统超时", attempt=attempt)
-                result = self.backend.result(key)
+                try:
+                    result = self.backend.result(key)
+                except TimeoutError:
+                    return record(trace.REVIEW, error="查询执行结果超时", attempt=attempt, source="幂等查询")
                 if result is not None:
-                    return succeeded(result, attempt=attempt, source="幂等查询")
+                    return record(trace.SUCCESS, result=result, attempt=attempt, source="幂等查询")
                 record("查询无记录", attempt=attempt, source="幂等查询")
             except BackendError as exc:
                 return record(trace.FAILED, error=str(exc), attempt=attempt)
             else:
-                return succeeded(result, attempt=attempt)
+                return record(trace.SUCCESS, result=result, attempt=attempt)
         return record(trace.REVIEW, error="初次执行和两次重试均无法确认结果")
 
     @staticmethod

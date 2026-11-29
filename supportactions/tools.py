@@ -11,6 +11,13 @@ class Rejected(Exception):
     pass
 
 
+class InvalidPaidAmount(Rejected):
+    reason = "订单实付金额缺失或无效"
+
+    def __init__(self):
+        super().__init__(self.reason)
+
+
 def money_cents(value) -> int:
     if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
         raise Rejected("参数类型错误")
@@ -82,5 +89,10 @@ def validate(backend: Backend, account: str, name: str, params: dict) -> None:
             raise Rejected("订单发货状态未知")
         if shipped:
             raise Rejected("订单已发货")
-    if name == "refund" and money_cents(params["amount"]) > order["paid_cents"]:
-        raise Rejected("退款金额超过实付")
+    if name == "refund":
+        amount_cents = money_cents(params["amount"])
+        paid_cents = order["paid_cents"]
+        if type(paid_cents) is not int or paid_cents < 0:
+            raise InvalidPaidAmount()
+        if amount_cents > paid_cents:
+            raise Rejected("退款金额超过实付")

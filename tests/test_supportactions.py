@@ -157,6 +157,51 @@ class SupportActionsTests(unittest.TestCase):
             self.assertEqual(runner.backend.refund_count("A-102"), 0)
             self.assertEqual(runner.backend.order("A-103")["address"], "青柚东路***")
 
+    def test_invalid_paid_amount_rejects_only_the_refund_step(self):
+        calls = [
+            *plan("查订单 A-101", "A"),
+            *plan("A-102 退款 39 元", "A"),
+            *plan("查订单 A-103", "A"),
+        ]
+        with self.runner() as runner:
+            for paid_cents in (None, 3900.5, -1):
+                with self.subTest(paid_cents=paid_cents):
+                    with runner.db:
+                        runner.db.execute("UPDATE orders SET paid_cents = ? WHERE order_id = 'A-102'", (paid_cents,))
+
+                    run = runner.submit("A", calls)
+                    steps = trace.replay(self.directory, run["run_id"])["steps"]
+                    self.assertEqual([step["status"] for step in steps], [trace.SUCCESS, REJECTED, trace.SUCCESS])
+                    self.assertEqual(steps[0]["result"]["order_id"], "A-101")
+                    self.assertEqual(steps[1]["error"], "订单实付金额缺失或无效")
+                    self.assertEqual(steps[2]["result"]["order_id"], "A-103")
+                    self.assertEqual(runner.queue(), [])
+
+    def test_invalid_paid_amount_closes_queued_refund_and_keeps_votes(self):
+        calls = [*plan("A-103 退款 600 元", "A"), *plan("查订单 A-101", "A")]
+        for votes_before_change in (0, 1):
+            with self.subTest(votes_before_change=votes_before_change), Runner(
+                self.enter_tempdir(), clock=lambda: self.now,
+            ) as runner:
+                run_id = runner.submit("A", calls)["run_id"]
+                if votes_before_change:
+                    self.assertEqual(runner.decide(run_id, 1, APPROVED, approver="previous")["status"], PENDING)
+                with runner.db:
+                    runner.db.execute("UPDATE orders SET paid_cents = NULL WHERE order_id = 'A-103'")
+
+                run = runner.decide(run_id, 1, APPROVED, approver="current")
+                queued = runner.queue()[0]
+                self.assertEqual(queued["status"], REJECTED)
+                self.assertEqual(queued["approvals_received"], votes_before_change + 1)
+                self.assertEqual([step["status"] for step in run["steps"]], [REJECTED, trace.SUCCESS])
+                self.assertEqual(run["steps"][0]["approval"], REJECTED)
+                self.assertEqual(run["steps"][0]["error"], "订单实付金额缺失或无效")
+                self.assertEqual(runner.decide(run_id, 1, APPROVED, approver="later"), run)
+                with self.assertRaisesRegex(ValueError, "该退款已拒绝"):
+                    runner.decide(run_id, 1, APPROVED, approver="later", fail_on_conflict=True)
+                self.assertEqual(runner.queue()[0], queued)
+                self.assertEqual(runner.backend.refund_count("A-103"), 0)
+
     def test_unknown_shipping_status_is_preserved_and_blocks_address_change(self):
         with self.runner() as runner:
             before = runner.backend.order("A-102")["address"]
@@ -191,6 +236,47 @@ class SupportActionsTests(unittest.TestCase):
                         event["tool"] == "change_address" and event["status"] == trace.SUCCESS
                         for event in events
                     ))
+
+    def test_punctuation_only_address_does_not_change_the_order(self):
+        with self.runner() as runner:
+            before = runner.backend.order("A-101")["address"]
+            for address in ("。", "～", "⋯⋯"):
+                with self.subTest(address=address):
+                    run = runner.submit("A", plan(f"A-101 改地址 {address}", "A"))
+                    self.assertEqual(run["steps"][0]["status"], REJECTED)
+                    self.assertEqual(runner.backend.order("A-101")["address"], before)
+                    events = trace.replay(self.directory, run["run_id"])["events"]
+                    self.assertEqual([(event["tool"], event["status"]) for event in events], [
+                        ("change_address", REJECTED),
+                    ])
+
+            for address, masked in (("青禾路18号", "青禾路***"), ("松果小区18号", "***")):
+                with self.subTest(address=address):
+                    step = runner.submit("A", plan(f"A-101 改地址 {address}", "A"))["steps"][0]
+                    self.assertEqual(step["status"], trace.SUCCESS)
+                    self.assertEqual(step["params"]["new_address"], masked)
+                    self.assertEqual(runner.backend.order("A-101")["address"], masked)
+
+    def test_address_from_previous_result_is_checked_before_masking(self):
+        calls = [
+            Call("lookup_order", {"order_id": "A-102"}),
+            Call("change_address", {"order_id": "A-101"}, args_from={"new_address": (1, "paid_cents")}),
+        ]
+        with self.runner() as runner:
+            before = runner.backend.order("A-101")["address"]
+            with runner.db:
+                runner.db.execute("UPDATE orders SET paid_cents = '。' WHERE order_id = 'A-102'")
+
+            run = runner.submit("A", calls)
+            self.assertEqual([step["status"] for step in run["steps"]], [trace.SUCCESS, REJECTED])
+            self.assertEqual(runner.backend.order("A-101")["address"], before)
+
+            with runner.db:
+                runner.db.execute("UPDATE orders SET paid_cents = '松果小区18号' WHERE order_id = 'A-102'")
+
+            step = runner.submit("A", calls)["steps"][1]
+            self.assertEqual((step["status"], step["params"]["new_address"]), (trace.SUCCESS, "***"))
+            self.assertEqual(runner.backend.order("A-101")["address"], "***")
 
     def test_multiple_address_changes_in_one_message_are_rejected(self):
         run_id = "multiple-address-changes"
@@ -578,6 +664,39 @@ class SupportActionsTests(unittest.TestCase):
             self.assertEqual(completed["steps"][0]["attempt"], 2)
             self.assertEqual(completed["steps"][0]["source"], "幂等查询")
             self.assertEqual(runner.backend.refund_count("A-102"), 1)
+
+    def test_refund_result_query_timeout_keeps_approval_and_stops_retry(self):
+        run_id = "refund-result-query-timeout"
+        key = f"{run_id}:1"
+        with self.runner(refunds_per_day=2) as runner:
+            runner.submit("A", plan("A-102 退款 39 元", "A"), run_id=run_id)
+            backend = Backend(runner.db, {key: "timeout_after_success"})
+            with (
+                patch.object(runner.backend, "execute", wraps=backend.execute) as execute,
+                patch.object(runner.backend, "result", side_effect=TimeoutError) as result,
+            ):
+                run = runner.decide(run_id, 1, APPROVED)
+                self.assertEqual(runner.decide(run_id, 1, APPROVED), run)
+                execute.assert_called_once_with(key, ANY, amount=39.0, order_id="A-102")
+                result.assert_called_once_with(key)
+            self.assertEqual(runner.backend.refund_count("A-102"), 1)
+
+        with self.runner(refunds_per_day=2) as runner:
+            second = runner.submit("A", plan("A-101 退款 39 元", "A"))
+            self.assertEqual(runner.decide(second["run_id"], 1, APPROVED)["status"], trace.SUCCESS)
+            third = runner.submit("A", plan("A-103 退款 39 元", "A"))
+            step = runner.decide(third["run_id"], 1, APPROVED)["steps"][0]
+            self.assertEqual((step["status"], step["error"]), (REJECTED, "该账户每天最多退款 2 次"))
+            self.assertEqual(runner.backend.refund_count("A-103"), 0)
+
+        self.assertEqual(trace.replay(self.directory, run_id), run)
+        self.assertEqual(run["status"], trace.REVIEW)
+        self.assertEqual([event["status"] for event in run["events"]], [
+            PENDING, "待执行", "结果不明", trace.REVIEW,
+        ])
+        step = run["steps"][0]
+        self.assertEqual((step["approval"], step["attempt"], step["error"]),
+                         (APPROVED, 1, "查询执行结果超时"))
 
     def test_unknown_timeout_tries_twice_more_then_stops(self):
         with self.runner(faults={"test-unknown:1": "unknown"}) as runner:

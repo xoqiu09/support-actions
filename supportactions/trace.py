@@ -8,6 +8,7 @@ from contextlib import closing
 from hashlib import sha256
 from itertools import chain
 from tempfile import NamedTemporaryFile
+from unicodedata import category
 
 
 UNEXECUTED = "未执行"
@@ -39,13 +40,21 @@ def safe_address(value: str) -> str:
     return prefix + "***"
 
 
+def stored_address(value: object) -> str | None:
+    if type(value) is not str or all(
+        char.isspace() or category(char).startswith("P") or char in "～⋯" for char in value
+    ):
+        return None
+    return safe_address(value)
+
+
 def safe_account(value: str) -> str | None:
     if isinstance(value, str) and re.fullmatch(r"[A-Z]", value):
         return value
     return None
 
 
-def stored_params(params: dict, fields: dict) -> dict | None:
+def stored_params(params: dict, fields: dict, *, check_address: bool = True) -> dict | None:
     # Preserve shape and type errors without persisting unexpected names or raw values.
     if not isinstance(params, dict):
         return None
@@ -58,7 +67,7 @@ def stored_params(params: dict, fields: dict) -> dict | None:
         elif type(value) is not str or not value.strip():
             result[key] = None
         elif key == "new_address":
-            result[key] = safe_address(value)
+            result[key] = stored_address(value) if check_address else safe_address(value)
         elif key == "account":
             result[key] = safe_account(value) or INVALID_VALUE
         else:
@@ -69,7 +78,8 @@ def stored_params(params: dict, fields: dict) -> dict | None:
 
 
 def safe_params(params: dict, fields: dict) -> dict:
-    sanitized = stored_params(params, fields) or {}
+    # Audit output can receive an address that is already masked as "***".
+    sanitized = stored_params(params, fields, check_address=False) or {}
     return {key: value if value is not None else INVALID_VALUE
             for key, value in sanitized.items() if key in fields}
 
