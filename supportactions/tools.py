@@ -3,7 +3,7 @@ from decimal import Decimal
 import math
 from typing import Callable
 
-from .backend import Backend, shipping_status
+from .backend import Backend, paid_amount_cents, shipping_status
 from .trace import INVALID_VALUE
 
 
@@ -13,6 +13,13 @@ class Rejected(Exception):
 
 class InvalidPaidAmount(Rejected):
     reason = "订单实付金额缺失或无效"
+
+    def __init__(self):
+        super().__init__(self.reason)
+
+
+class RefundExceedsPaidAmount(Rejected):
+    reason = "退款金额超过实付"
 
     def __init__(self):
         super().__init__(self.reason)
@@ -32,7 +39,7 @@ def lookup_order(backend: Backend, order_id: str) -> dict:
     row = backend.order(order_id)
     result = {
         "order_id": order_id,
-        "paid_cents": row["paid_cents"],
+        "paid_cents": paid_amount_cents(row["paid_cents"]),
         "shipped": shipping_status(row["shipped"]),
     }
     if row["note"]:
@@ -91,8 +98,8 @@ def validate(backend: Backend, account: str, name: str, params: dict) -> None:
             raise Rejected("订单已发货")
     if name == "refund":
         amount_cents = money_cents(params["amount"])
-        paid_cents = order["paid_cents"]
-        if type(paid_cents) is not int or paid_cents < 0:
+        paid_cents = paid_amount_cents(order["paid_cents"])
+        if paid_cents is None:
             raise InvalidPaidAmount()
         if amount_cents > paid_cents:
-            raise Rejected("退款金额超过实付")
+            raise RefundExceedsPaidAmount()
