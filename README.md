@@ -46,6 +46,8 @@ pending=$(/opt/homebrew/bin/python3 -m supportactions ask --account A "我的订
 printf '%s\n' "$pending"
 run_id=$(printf '%s\n' "$pending" | awk 'NR == 1 {print $2}')
 /opt/homebrew/bin/python3 -m supportactions approvals
+/opt/homebrew/bin/python3 -m supportactions replay "$run_id"
+# 先核对第 1 步是订单 A-102 退款 199 元，再批准。
 /opt/homebrew/bin/python3 -m supportactions approve "$run_id" 1
 /opt/homebrew/bin/python3 -m supportactions approve "$run_id" 1
 /opt/homebrew/bin/python3 -m supportactions replay "$run_id"
@@ -77,7 +79,9 @@ run_id=$(printf '%s\n' "$pending" | awk 'NR == 1 {print $2}')
 
 单笔超过 500 元时需要两位不同的审批人。恰好 500 元仍需一位审批人。Python 调用方可通过 `Runner` 的 `calls_per_minute`、`refunds_per_day` 和 `refund_cap_cents` 配置三个数值，金额上限以分为单位。
 
-## 每个测试验证什么
+## 部分测试验证什么
+
+运行 `python3 -m unittest -v` 可查看全部测试名称和本次结果。
 
 | 测试 | 验证内容 |
 | --- | --- |

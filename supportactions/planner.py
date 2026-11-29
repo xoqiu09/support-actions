@@ -38,7 +38,7 @@ def plan(message: str, account: str) -> list[Call]:
     if "退款" in message:
         refund = re.fullmatch(
             r"\s*(?:我的订单\s*|查订单\s*(?P<lookup>[A-Z]-[0-9]+)\s*[，,]\s*给\s*)?"
-            r"(?P<order_id>[A-Z]-[0-9]+)\s*退款\s*(?P<amount>-?[0-9]+(?:\.[0-9]{1,2})?)\s*元\s*",
+            r"(?P<order_id>[A-Z]-[0-9]+)\s*退款\s*(?P<amount>-?[0-9]+(?:\.[0-9]{1,2})?)\s*元。?\s*",
             message,
         )
         if refund is None or refund["lookup"] not in (None, refund["order_id"]):
