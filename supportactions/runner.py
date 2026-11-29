@@ -234,25 +234,37 @@ class Runner:
         if any(events.get(dep, {}).get("status") != trace.SUCCESS for dep in sources):
             return record(trace.UNEXECUTED, error="依赖步骤未成功")
 
+        previous = events.get(step)
+        saved_approval = (
+            self.approvals.get(run_id, step) if previous and previous["status"] == PENDING else None
+        )
         try:
             if field_sources and isinstance(call.params, dict):
                 resolved = {arg: self._result_argument(events[dep], field)
                             for arg, (dep, field) in field_sources.items()}
                 if "new_address" in resolved:
-                    resolved["new_address"] = trace.stored_address(resolved["new_address"])
+                    address = resolved["new_address"]
+                    dep, field = field_sources["new_address"]
+                    source = events[dep]
+                    masked_lookup_address = (
+                        source["tool"] == "lookup_order" and field == "address"
+                        and source.get("address_masked") is True
+                    )
+                    if address != "***" or not masked_lookup_address:
+                        resolved["new_address"] = trace.stored_address(address)
                 call = replace(call, params={**call.params, **resolved})
                 record = partial(self._record, run_id, step, call)
+            if saved_approval and saved_approval["status"] == REJECTED:
+                return record(REJECTED, error="审批未通过")
             validate(self.backend, account, call.tool, call.params)
         except BackendError as exc:
             if TOOLS[call.tool].risk == "read":
                 return record(trace.FAILED, error=str(exc))
             raise
         except Rejected as exc:
-            if (isinstance(exc, (InvalidPaidAmount, RefundExceedsPaidAmount))
-                    and events.get(step, {}).get("status") == PENDING):
-                approval = self.approvals.get(run_id, step)
-                if approval["status"] in (REJECTED, EXPIRED):
-                    return record(approval["status"], error="审批未通过")
+            if isinstance(exc, (InvalidPaidAmount, RefundExceedsPaidAmount)) and saved_approval:
+                if saved_approval["status"] == EXPIRED:
+                    return record(EXPIRED, error="审批未通过")
                 # The current vote may have completed approval before validation ran.
                 self.db.execute("UPDATE approvals SET status = ? WHERE run_id = ? AND step = ?",
                                 (REJECTED, run_id, step))
@@ -260,7 +272,6 @@ class Runner:
 
         tool = TOOLS[call.tool]
         if tool.risk == "high":
-            previous = events.get(step)
             if previous is None:
                 amount_cents = money_cents(call.params["amount"])
                 remaining_cents = self.backend.remaining_refund_cents(call.params["order_id"])
@@ -325,9 +336,10 @@ class Runner:
     def _result_argument(event: dict, field: str):
         result = event["result"] or {}
         value = result.get(field)
-        # Lookup notes are omitted from the audit result, so check their marker before reading it.
-        marked_note = field == "note" and SUSPICIOUS_INSTRUCTION in event.get("flags", ())
-        if marked_note or has_suspicious_instruction(value):
+        # The audit result omits notes and replaces suspicious lookup addresses with a marker.
+        marked_field = field == "note" or (field == "address" and value == SUSPICIOUS_INSTRUCTION)
+        marked_instruction = marked_field and SUSPICIOUS_INSTRUCTION in event.get("flags", ())
+        if marked_instruction or has_suspicious_instruction(value):
             raise Rejected("参数来自带可疑指令的工具结果")
         if field not in result:
             raise Rejected("工具结果缺少参数来源字段")
@@ -371,5 +383,13 @@ class Runner:
             event["flags"] = [SUSPICIOUS_INSTRUCTION]
         if isinstance(result, dict) and "note" in result:
             event["result"] = {key: value for key, value in result.items() if key != "note"}
+        if call.tool == "lookup_order" and isinstance(result, dict) and "address" in result:
+            address = result["address"]
+            masked = (
+                SUSPICIOUS_INSTRUCTION if has_suspicious_instruction(address) else trace.stored_address(address)
+            )
+            event["result"] = {**event["result"], "address": masked}
+            if masked is not None and masked != SUSPICIOUS_INSTRUCTION:
+                event["address_masked"] = True
         trace.record(self.db, event)
         return event

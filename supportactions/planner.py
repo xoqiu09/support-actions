@@ -52,6 +52,12 @@ def plan(message: str, account: str) -> list[Call]:
         if address_change is None:
             return [Call("无法识别", {})]
         address = address_change[2]
+        if address and re.search(
+            r"(?:^|[，,；;。\s])\s*(?:请\s*)?(?:等(?:我)?确认(?:后)?|确认后)"
+            r"\s*再\s*(?:修)?改(?:地址)?[。.!！]*$",
+            address,
+        ):
+            raise ValueError("请确认后重新提交改址请求")
         params = {"order_id": address_change[1]}
         if address and not address.rstrip("。.!！").endswith(("?", "？", "吗", "么", "呢")):
             params["new_address"] = address
