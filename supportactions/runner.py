@@ -11,7 +11,7 @@ from . import trace
 from .approvals import APPROVED, EXPIRED, PENDING, REJECTED, Approvals
 from .backend import Backend, BackendError
 from .planner import SUSPICIOUS_INSTRUCTION, Call, has_suspicious_instruction
-from .tools import TOOLS, InvalidPaidAmount, Rejected, money_cents, validate
+from .tools import TOOLS, InvalidPaidAmount, RefundExceedsPaidAmount, Rejected, money_cents, validate
 
 
 def _quota_windows(now: datetime) -> tuple[str, str]:
@@ -53,7 +53,9 @@ class Runner:
                 self.approvals.upgrade_votes()
             if version < 2:
                 self.approvals.upgrade_deadlines()
-                self.db.execute("PRAGMA user_version = 2")
+            if version < 3:
+                self._repair_rejected_refund_approvals()
+                self.db.execute("PRAGMA user_version = 3")
 
     def _restore_quota_usage(self) -> None:
         current_minute, current_day = _quota_windows(self.clock())
@@ -83,6 +85,22 @@ class Runner:
             amount = json.loads(row["plan"])[row["step"] - 1]["params"]["amount"]
             self.db.execute("UPDATE approvals SET required = ? WHERE run_id = ? AND step = ?",
                             (self._required_approvals(amount), row["run_id"], row["step"]))
+
+    def _repair_rejected_refund_approvals(self) -> None:
+        rows = self.db.execute("""
+            SELECT approvals.run_id, approvals.step, events.payload
+            FROM approvals JOIN events ON events.seq = (
+                SELECT MAX(seq) FROM events
+                WHERE run_id = approvals.run_id AND step = approvals.step
+            )
+            WHERE approvals.status = ?
+        """, (PENDING,)).fetchall()
+        for row in rows:
+            event = json.loads(row["payload"])
+            if (event["tool"] == "refund" and event["status"] == REJECTED
+                    and event.get("error") == RefundExceedsPaidAmount.reason):
+                self.db.execute("UPDATE approvals SET status = ? WHERE run_id = ? AND step = ?",
+                                (REJECTED, row["run_id"], row["step"]))
 
     def _required_approvals(self, amount) -> int:
         return 2 if money_cents(amount) > self.refund_cap_cents else 1
@@ -194,7 +212,7 @@ class Runner:
             if status in (PENDING, trace.REVIEW):
                 break
             if (status == REJECTED and TOOLS[call.tool].risk == "high"
-                    and event.get("error") != InvalidPaidAmount.reason):
+                    and event.get("error") not in (InvalidPaidAmount.reason, RefundExceedsPaidAmount.reason)):
                 approval = self.approvals.get(run_id, step)
                 if approval and approval["status"] == REJECTED:
                     for later_step, later_call in enumerate(calls[step:], step + 1):
@@ -225,8 +243,13 @@ class Runner:
                 call = replace(call, params={**call.params, **resolved})
                 record = partial(self._record, run_id, step, call)
             validate(self.backend, account, call.tool, call.params)
+        except BackendError as exc:
+            if TOOLS[call.tool].risk == "read":
+                return record(trace.FAILED, error=str(exc))
+            raise
         except Rejected as exc:
-            if isinstance(exc, InvalidPaidAmount) and events.get(step, {}).get("status") == PENDING:
+            if (isinstance(exc, (InvalidPaidAmount, RefundExceedsPaidAmount))
+                    and events.get(step, {}).get("status") == PENDING):
                 approval = self.approvals.get(run_id, step)
                 if approval["status"] in (REJECTED, EXPIRED):
                     return record(approval["status"], error="审批未通过")
@@ -263,7 +286,11 @@ class Runner:
         self._use_quota(account, minute)
 
         if tool.risk == "read":
-            return record(trace.SUCCESS, result=tool.handler(self.backend, **call.params))
+            try:
+                result = tool.handler(self.backend, **call.params)
+            except BackendError as exc:
+                return record(trace.FAILED, error=str(exc))
+            return record(trace.SUCCESS, result=result)
 
         def apply_effect(**params):
             result = tool.handler(self.backend, **params)

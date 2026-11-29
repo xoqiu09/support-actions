@@ -15,6 +15,12 @@ def shipping_status(value) -> bool | None:
     return bool(value)
 
 
+def paid_amount_cents(value) -> int | None:
+    if type(value) is not int or value < 0:
+        return None
+    return value
+
+
 class Backend:
     """The runner holds a write transaction around each workflow transition."""
 
@@ -58,7 +64,7 @@ class Backend:
         return {"orders": [
             {
                 "order_id": row["order_id"],
-                "paid_cents": row["paid_cents"],
+                "paid_cents": paid_amount_cents(row["paid_cents"]),
                 "shipped": shipping_status(row["shipped"]),
             }
             for row in rows

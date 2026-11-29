@@ -7,6 +7,7 @@ import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import localcontext
 from io import StringIO
@@ -18,9 +19,10 @@ from zoneinfo import ZoneInfo
 from supportactions import trace
 from supportactions import __main__ as cli_module
 from supportactions.approvals import APPROVED, EXPIRED, PENDING, REJECTED, TTL, Approvals
-from supportactions.backend import Backend
+from supportactions.backend import Backend, BackendError
 from supportactions.planner import Call, plan
 from supportactions.runner import Runner
+from supportactions.tools import TOOLS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -202,6 +204,48 @@ class SupportActionsTests(unittest.TestCase):
                 self.assertEqual(runner.queue()[0], queued)
                 self.assertEqual(runner.backend.refund_count("A-103"), 0)
 
+    def test_refund_exceeding_corrected_payment_closes_approval(self):
+        calls = [*plan("A-103 退款 600 元", "A"), *plan("查订单 A-101", "A")]
+        with self.runner() as runner:
+            run_id = runner.submit("A", calls)["run_id"]
+            with runner.db:
+                runner.db.execute("UPDATE orders SET paid_cents = 59900 WHERE order_id = 'A-103'")
+
+            run = runner.decide(run_id, 1, APPROVED, approver="first")
+            self.assertEqual(run, trace.replay(self.directory, run_id))
+            self.assertEqual([step["status"] for step in run["steps"]], [REJECTED, trace.SUCCESS])
+            self.assertEqual(run["steps"][0]["error"], "退款金额超过实付")
+            queued = runner.queue()[0]
+            self.assertEqual((queued["status"], queued["approvals_received"]), (REJECTED, 1))
+            self.assertEqual(run["steps"][0]["approval"], REJECTED)
+            self.assertEqual(runner.decide(run_id, 1, APPROVED, approver="second"), run)
+            self.assertEqual(runner.queue()[0], queued)
+            self.assertEqual(runner.backend.refund_count("A-103"), 0)
+
+    def test_legacy_overpayment_rejection_blocks_second_vote_after_upgrade(self):
+        with self.runner() as runner:
+            run_id = runner.submit("A", plan("A-103 退款 600 元", "A"))["run_id"]
+            waiting_id = runner.submit("A", plan("A-102 退款 39 元", "A"))["run_id"]
+            with runner.db:
+                runner.db.execute("PRAGMA user_version = 2")
+                runner.db.execute("UPDATE orders SET paid_cents = 59900 WHERE order_id = 'A-103'")
+                self.assertEqual(runner.approvals.decide(run_id, 1, self.now, APPROVED, approver="first"), PENDING)
+                # The old runner recorded the rejection without closing the approval.
+                event = trace.latest(runner.db, run_id)[1]
+                event.update(status=REJECTED, error="退款金额超过实付", approvals_received=1)
+                trace.record(runner.db, event)
+
+        recorded = trace.replay(self.directory, run_id)
+        with self.runner() as runner:
+            before = {row["run_id"]: row for row in runner.queue()}
+            self.assertEqual(runner.decide(run_id, 1, APPROVED, approver="second"), recorded)
+            after = {row["run_id"]: row for row in runner.queue()}
+            queued = after[run_id]
+            self.assertEqual((queued["status"], queued["approvals_received"]), (REJECTED, 1))
+            self.assertEqual(before[run_id], queued)
+            self.assertEqual(after[waiting_id]["status"], PENDING)
+            self.assertEqual(runner.backend.refund_count("A-103"), 0)
+
     def test_unknown_shipping_status_is_preserved_and_blocks_address_change(self):
         with self.runner() as runner:
             before = runner.backend.order("A-102")["address"]
@@ -223,6 +267,34 @@ class SupportActionsTests(unittest.TestCase):
                         self.assertEqual((change["status"], change["error"]), (REJECTED, "订单发货状态未知"))
                     with self.subTest(operation="stored_address"):
                         self.assertEqual(runner.backend.order("A-102")["address"], before)
+
+    def test_order_queries_hide_invalid_paid_amounts(self):
+        address = "松果小区18号"
+        with self.runner() as runner:
+            with runner.db:
+                runner.db.execute("UPDATE orders SET paid_cents = ? WHERE order_id = 'A-102'", (address,))
+
+            for message, tool in (("查订单 A-102", "lookup_order"), ("我的订单", "list_orders")):
+                with self.subTest(tool=tool):
+                    output = self.cli("ask", "--account", "A", message)
+                    self.assertIn(f"1 {tool} 成功", output)
+                    self.assertNotIn(address, output)
+                    run_id = output.splitlines()[0].split()[1]
+                    lines = (self.directory / "traces" / f"{run_id}.jsonl").read_text(encoding="utf-8")
+                    payload = runner.db.execute("SELECT payload FROM events WHERE run_id = ?", (run_id,)).fetchone()[0]
+                    self.assertNotIn(address, lines)
+                    self.assertNotIn(address, payload)
+                    event = json.loads(payload)
+                    self.assertEqual(json.loads(lines), event)
+                    result = event["result"]
+                    orders = result["orders"] if tool == "list_orders" else [result]
+                    amounts = {order["order_id"]: order["paid_cents"] for order in orders}
+                    self.assertIsNone(amounts["A-102"])
+                    if tool == "list_orders":
+                        self.assertEqual(amounts["A-101"], 25900)
+
+            normal = self.cli("ask", "--account", "A", "查订单 A-101")
+            self.assertIn('"paid_cents": 25900', normal)
 
     def test_address_questions_do_not_change_the_order(self):
         with self.runner() as runner:
@@ -260,20 +332,18 @@ class SupportActionsTests(unittest.TestCase):
     def test_address_from_previous_result_is_checked_before_masking(self):
         calls = [
             Call("lookup_order", {"order_id": "A-102"}),
-            Call("change_address", {"order_id": "A-101"}, args_from={"new_address": (1, "paid_cents")}),
+            Call("change_address", {"order_id": "A-101"}, args_from={"new_address": (1, "address")}),
         ]
-        with self.runner() as runner:
+        lookup = Mock(return_value={"order_id": "A-102", "address": "。"})
+        tool = replace(TOOLS["lookup_order"], handler=lookup)
+        with self.runner() as runner, patch.dict(TOOLS, lookup_order=tool):
             before = runner.backend.order("A-101")["address"]
-            with runner.db:
-                runner.db.execute("UPDATE orders SET paid_cents = '。' WHERE order_id = 'A-102'")
 
             run = runner.submit("A", calls)
             self.assertEqual([step["status"] for step in run["steps"]], [trace.SUCCESS, REJECTED])
             self.assertEqual(runner.backend.order("A-101")["address"], before)
 
-            with runner.db:
-                runner.db.execute("UPDATE orders SET paid_cents = '松果小区18号' WHERE order_id = 'A-102'")
-
+            lookup.return_value = {"order_id": "A-102", "address": "松果小区18号"}
             step = runner.submit("A", calls)["steps"][1]
             self.assertEqual((step["status"], step["params"]["new_address"]), (trace.SUCCESS, "***"))
             self.assertEqual(runner.backend.order("A-101")["address"], "***")
@@ -409,6 +479,38 @@ class SupportActionsTests(unittest.TestCase):
         self.assertEqual(self.cli("approve", run_id, "1"), stdout.getvalue())
         with self.runner() as runner:
             self.assertEqual(runner.backend.refund_count("A-102"), 1)
+
+    def test_order_list_failure_keeps_approved_refund(self):
+        calls = [*plan("A-102 退款 39 元", "A"), *plan("我的订单", "A")]
+        failed_list = replace(TOOLS["list_orders"], handler=Mock(side_effect=BackendError("订单列表暂不可用")))
+        with self.runner() as runner, patch.dict(TOOLS, list_orders=failed_list):
+            run_id = runner.submit("A", calls)["run_id"]
+            run = runner.decide(run_id, 1, APPROVED)
+            self.assertEqual(runner.queue()[0]["status"], APPROVED)
+            self.assertEqual([step["status"] for step in run["steps"]], [trace.SUCCESS, trace.FAILED])
+            self.assertEqual(run["steps"][1]["error"], "订单列表暂不可用")
+            self.assertEqual(runner.decide(run_id, 1, APPROVED), run)
+            self.assertEqual([tuple(row) for row in runner.db.execute("SELECT * FROM refunds")], [("A-102", 3900)])
+
+    def test_order_lookup_validation_failure_keeps_approved_refund(self):
+        calls = [*plan("A-102 退款 39 元", "A"), *plan("查订单 A-101", "A")]
+        with self.runner() as runner:
+            run_id = runner.submit("A", calls)["run_id"]
+            lookup = runner.backend.order
+
+            def order(order_id):
+                if order_id == "A-101":
+                    raise BackendError("订单查询暂不可用")
+                return lookup(order_id)
+
+            with patch.object(runner.backend, "order", side_effect=order):
+                run = runner.decide(run_id, 1, APPROVED)
+                self.assertEqual(runner.queue()[0]["status"], APPROVED)
+                self.assertEqual([step["status"] for step in run["steps"]], [trace.SUCCESS, trace.FAILED])
+                self.assertEqual(run["steps"][1]["error"], "订单查询暂不可用")
+                self.assertEqual(runner.decide(run_id, 1, APPROVED), run)
+                refunds = runner.db.execute("SELECT * FROM refunds")
+                self.assertEqual([tuple(row) for row in refunds], [("A-102", 3900)])
 
     def test_refund_after_full_refund_is_rejected_before_approval(self):
         with self.runner() as runner:
