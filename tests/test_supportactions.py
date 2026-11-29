@@ -317,16 +317,25 @@ class SupportActionsTests(unittest.TestCase):
 
     def test_negated_refund_does_not_enter_approval_queue(self):
         with self.runner() as runner:
-            runner.submit("A", plan("A-102 不要退款 39 元", "A"))
+            for suffix in ("", "。"):
+                with self.subTest(suffix=suffix):
+                    run = runner.submit("A", plan(f"A-102 不要退款 39 元{suffix}", "A"))
+                    self.assertEqual(run["status"], REJECTED)
             self.assertEqual(runner.backend.refund_count("A-102"), 0)
             self.assertEqual(len(runner.queue()), 0)
 
     def test_affirmative_refund_enters_approval_queue(self):
         with self.runner() as runner:
-            run = runner.submit("A", plan("A-102 退款 39 元", "A"))
-            self.assertEqual([(row["run_id"], row["status"]) for row in runner.queue()], [
-                (run["run_id"], PENDING),
-            ])
+            expected_queue = []
+            for suffix in ("", "。"):
+                with self.subTest(suffix=suffix):
+                    run = runner.submit("A", plan(f"A-102 退款 39 元{suffix}", "A"))
+                    self.assertEqual(run["status"], PENDING)
+                    self.assertEqual(run["steps"][0]["params"], {"order_id": "A-102", "amount": 39.0})
+                    expected_queue.append((run["run_id"], PENDING))
+            self.assertCountEqual(
+                [(row["run_id"], row["status"]) for row in runner.queue()], expected_queue,
+            )
             self.assertEqual(runner.backend.refund_count("A-102"), 0)
 
     def test_refund_waits_for_approval_and_runs_once_after_restart(self):
